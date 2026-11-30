@@ -2,121 +2,92 @@ package afdian
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json/v2"
-	"errors"
+	"encoding/pem"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
-	"time"
-
-	"github.com/Sn0wo2/go-afdian-api/v2/internal/webhook"
-	"github.com/Sn0wo2/go-afdian-api/v2/pkg/payload"
 )
 
-type CallBack func(p *payload.WebHook, errs ...error)
-
 type WebHook struct {
-	client     *Client
-	HTTPServer *http.Server
+	Type  string `json:"type"` // e.g. "order"
+	Order Order  `json:"order"`
+	Sign  string `json:"sign"`
 }
 
-func NewWebHook(client *Client) *WebHook {
-	client.WebHook = &WebHook{client: client}
+type WebHookHandler func(r *http.Request, hook WebHook, err error) error
 
-	return client.WebHook
-}
+var publicKey = func() *rsa.PublicKey {
+	block, _ := pem.Decode([]byte(`-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwwdaCg1Bt+UKZKs0R54y
+lYnuANma49IpgoOwNmk3a0rhg/PQuhUJ0EOZSowIC44l0K3+fqGns3Ygi4AfmEfS
+4EKbdk1ahSxu7Zkp2rHMt+R9GarQFQkwSS/5x1dYiHNVMiR8oIXDgjmvxuNes2Cr
+8fw9dEF0xNBKdkKgG2qAawcN1nZrdyaKWtPVT9m2Hl0ddOO9thZmVLFOb9NVzgYf
+jEgI+KWX6aY19Ka/ghv/L4t1IXmz9pctablN5S0CRWpJW3Cn0k6zSXgjVdKm4uN7
+jRlgSRaf/Ind46vMCm3N2sgwxu/g3bnooW+db0iLo13zzuvyn727Q3UDQ0MmZcEW
+MQIDAQAB
+-----END PUBLIC KEY-----`))
 
-func (wh *WebHook) Start() error {
-	if wh.client.cfg.WebHookListenAddr == "" {
-		return errors.New("WebHookListenAddr is empty")
+	key, err := x509.ParsePKIXPublicKey(block.Bytes)
+
+	pub, ok := key.(*rsa.PublicKey)
+	if err != nil || !ok {
+		panic("afdian: invalid embedded webhook public key")
 	}
 
-	wh.HTTPServer = &http.Server{
-		Addr:              wh.client.cfg.WebHookListenAddr,
-		Handler:           http.HandlerFunc(wh.handle),
-		ReadHeaderTimeout: 5 * time.Second,
+	return pub
+}()
+
+func (h WebHookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Data WebHook `json:"data"`
 	}
 
-	return wh.HTTPServer.ListenAndServe()
-}
+	reply := func(err error, status, ec int, em string) {
+		if h(r, body.Data, err) != nil && err == nil {
+			status, ec, em = http.StatusInternalServerError, http.StatusInternalServerError, "Internal server error"
+		}
 
-func (wh *WebHook) handle(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-
-	p := &payload.WebHook{RawRequest: r}
-
-	handleErr := func(err error, status, ec int, msg string) {
-		go wh.runCallback(p, err)
-
-		_ = wh.writeResponse(w, status, &payload.WebHook{Base: payload.Base{EC: ec, EM: msg}})
-	}
-
-	if r.URL.Path != wh.client.cfg.WebHookPath {
-		handleErr(fmt.Errorf("invalid path: %s", r.URL.Path), http.StatusNotFound, http.StatusNotFound, "Not found")
-
-		return
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.MarshalWrite(w, APIError{EC: ec, EM: em})
 	}
 
 	if r.Method != http.MethodPost {
-		handleErr(fmt.Errorf("invalid method: %s", r.Method), http.StatusMethodNotAllowed, http.StatusMethodNotAllowed, "Method not allowed")
+		reply(fmt.Errorf("invalid method: %s", r.Method), http.StatusMethodNotAllowed, http.StatusMethodNotAllowed, "Method not allowed")
 
 		return
 	}
 
-	raw, err := io.ReadAll(r.Body)
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err == nil {
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		err = json.Unmarshal(raw, &body)
+	}
+
 	if err != nil {
-		handleErr(err, http.StatusInternalServerError, http.StatusInternalServerError, "Internal server error")
+		reply(err, http.StatusBadRequest, http.StatusBadRequest, "Bad request")
 
 		return
 	}
 
-	if len(raw) == 0 {
-		handleErr(errors.New("empty request body"), http.StatusBadRequest, http.StatusBadRequest, "Bad request")
-
-		return
+	sig, err := base64.StdEncoding.DecodeString(body.Data.Sign)
+	if err == nil {
+		o := body.Data.Order
+		sum := sha256.Sum256([]byte(o.OutTradeNo + o.UserID + o.PlanID + o.TotalAmount))
+		err = rsa.VerifyPKCS1v15(publicKey, crypto.SHA256, sum[:], sig)
 	}
 
-	r.Body = io.NopCloser(bytes.NewReader(raw))
-
-	if err := json.Unmarshal(raw, p); err != nil {
-		handleErr(err, http.StatusBadRequest, http.StatusBadRequest, "Bad request")
-
-		return
-	}
-
-	if err := webhook.Verify(p); err != nil {
-		handleErr(err, http.StatusOK, http.StatusBadRequest, "signature verification failed")
-
-		return
-	}
-
-	go wh.runCallback(p)
-
-	_ = wh.writeResponse(w, http.StatusOK, &payload.WebHook{Base: payload.Base{EC: http.StatusOK, EM: "OK"}})
-}
-
-func (wh *WebHook) runCallback(p *payload.WebHook, errs ...error) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("afdian: recovered from webhook callback panic: %v", r)
-		}
-	}()
-
-	if cb := wh.client.cfg.WebHookCallback; cb != nil {
-		cb(p, errs...)
-	}
-}
-
-func (wh *WebHook) writeResponse(w http.ResponseWriter, status int, writePayload *payload.WebHook) error {
-	w.WriteHeader(status)
-
-	data, err := json.Marshal(writePayload)
 	if err != nil {
-		return err
+		reply(err, http.StatusOK, http.StatusBadRequest, "signature verification failed")
+
+		return
 	}
 
-	_, err = w.Write(data)
-
-	return err
+	reply(nil, http.StatusOK, http.StatusOK, "OK")
 }

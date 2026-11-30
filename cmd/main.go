@@ -1,29 +1,18 @@
 package main
 
 import (
+	"context"
 	"fmt"
-	"io"
 	"os"
 
-	"github.com/Sn0wo2/go-afdian-api/v2"
-	"github.com/parquet-go/bitpack/unsafecast"
+	"github.com/Sn0wo2/go-afdian-api/v3"
 )
 
 func main() {
-	client := afdian.NewClient(&afdian.Config{
-		UserID:   os.Getenv("USER_ID"),
-		APIToken: os.Getenv("API_TOKEN"),
-	})
-
-	sponsor, err := client.QuerySponsor(1, 100)
+	sponsors, err := afdian.NewClient(os.Getenv("USER_ID"), os.Getenv("API_TOKEN")).QuerySponsor(context.Background(), 1, 100)
 	if err != nil {
 		panic(err)
 	}
 
-	body, err := io.ReadAll(sponsor.RawResponse.Body)
-	if err != nil {
-		panic(err)
-	}
-
-	fmt.Println(unsafecast.String(body))
+	fmt.Printf("%+v\n", sponsors)
 }

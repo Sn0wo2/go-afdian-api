@@ -1,53 +1,13 @@
 package afdian
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/Sn0wo2/go-afdian-api/v2/internal/utils"
-	"github.com/Sn0wo2/go-afdian-api/v2/pkg/payload"
 )
-
-func (c *Client) doRequest[P utils.APIResponder](p P, endpoint string, params map[string]string) (P, error) {
-	resp, err := c.Send(endpoint, params) //nolint:bodyclose // false positive: utils.Response.Process closes the body
-	if err != nil {
-		return p, err
-	}
-
-	if err := (utils.Response{}).Process(resp, p); err != nil {
-		return p, err
-	}
-
-	return p, nil
-}
-
-func (c *Client) Ping() (*payload.Ping, error) {
-	return c.doRequest(new(payload.Ping), "/open/ping", map[string]string{"unix": strconv.FormatInt(time.Now().Unix(), 10)})
-}
-
-func (c *Client) QueryRandomReply(outTradeNo string, outTradeNos ...string) (*payload.QueryRandomReply, error) {
-	return c.doRequest(new(payload.QueryRandomReply), "/open/query-random-reply", map[string]string{"out_trade_no": strings.Join(slices.Concat([]string{outTradeNo}, outTradeNos), ",")})
-}
-
-func (c *Client) QueryOrder(page, perPage int, outTradeNo ...string) (*payload.QueryOrder, error) {
-	return c.doRequest(new(payload.QueryOrder), "/open/query-order", map[string]string{"page": strconv.Itoa(page), "per_page": strconv.Itoa(perPage), "out_trade_no": strings.Join(outTradeNo, ",")})
-}
-
-func (c *Client) QuerySponsor(page, perPage int, userIDs ...string) (*payload.QuerySponsor, error) {
-	return c.doRequest(new(payload.QuerySponsor), "/open/query-sponsor", map[string]string{"page": strconv.Itoa(page), "per_page": strconv.Itoa(perPage), "user_id": strings.Join(userIDs, ",")})
-}
-
-func (c *Client) QueryPlan(planID string) (*payload.QueryPlan, error) {
-	return c.doRequest(new(payload.QueryPlan), "/open/query-plan", map[string]string{"plan_id": planID})
-}
-
-func (c *Client) SendMsg(recipient, content string) (*payload.SendMsg, error) {
-	return c.doRequest(new(payload.SendMsg), "/open/send-msg", map[string]string{"recipient": recipient, "content": content})
-}
 
 const (
 	UpdateRandomReplyTypeAppend    = "append"
@@ -67,22 +27,74 @@ type UpdatePlanReplyOptions struct {
 	UpdateRandomReplyType string
 }
 
-func (c *Client) UpdatePlanReply(opts UpdatePlanReplyOptions) (*payload.UpdatePlanReply, error) {
+func (c *Client) Ping(ctx context.Context) (Ping, error) {
+	return c.call[Ping](ctx, Request{Path: "open/ping", Params: map[string]string{"unix": strconv.FormatInt(time.Now().Unix(), 10)}})
+}
+
+func (c *Client) QueryOrder(ctx context.Context, page, perPage int, outTradeNos ...string) (Page[Order], error) {
+	return c.call[Page[Order]](ctx, Request{Path: "open/query-order", Params: map[string]string{"page": strconv.Itoa(page), "per_page": strconv.Itoa(perPage), "out_trade_no": strings.Join(outTradeNos, ",")}})
+}
+
+func (c *Client) QuerySponsor(ctx context.Context, page, perPage int, userIDs ...string) (Page[Sponsor], error) {
+	return c.call[Page[Sponsor]](ctx, Request{Path: "open/query-sponsor", Params: map[string]string{"page": strconv.Itoa(page), "per_page": strconv.Itoa(perPage), "user_id": strings.Join(userIDs, ",")}})
+}
+
+func (c *Client) QueryRandomReply(ctx context.Context, outTradeNo string, outTradeNos ...string) ([]RandomReply, error) {
+	data, err := c.call[struct {
+		List []RandomReply `json:"list"`
+	}](ctx, Request{Path: "open/query-random-reply", Params: map[string]string{"out_trade_no": strings.Join(append([]string{outTradeNo}, outTradeNos...), ",")}})
+
+	return data.List, err
+}
+
+func (c *Client) QueryPlan(ctx context.Context, planID string) (Plan, error) {
+	data, err := c.call[struct {
+		Plan Plan `json:"plan"`
+	}](ctx, Request{Path: "open/query-plan", Params: map[string]string{"plan_id": planID}})
+
+	return data.Plan, err
+}
+
+// SendMsg is rate limited to 10/s and 1000/h by afdian.
+func (c *Client) SendMsg(ctx context.Context, recipient, content string) error {
+	_, err := c.call[any](ctx, Request{Path: "open/send-msg", Params: map[string]string{"recipient": recipient, "content": content}})
+
+	return err
+}
+
+func (c *Client) UpdatePlanReply(ctx context.Context, opts UpdatePlanReplyOptions) error {
 	if (opts.PlanID == "") == (opts.SkuID == "") {
-		return nil, errors.New("exactly one of PlanID or SkuID must be set")
+		return errors.New("exactly one of PlanID or SkuID must be set")
 	}
 
 	switch opts.UpdateRandomReplyType {
-	case "", UpdateRandomReplyTypeAppend, UpdateRandomReplyTypeOverwrite:
+	case UpdateRandomReplyTypeAppend, UpdateRandomReplyTypeOverwrite:
+	case "":
+		if opts.AutoRandomReply != "" {
+			return errors.New("UpdateRandomReplyType is required when AutoRandomReply is set")
+		}
 	default:
-		return nil, fmt.Errorf("invalid UpdateRandomReplyType: %q", opts.UpdateRandomReplyType)
+		return fmt.Errorf("invalid UpdateRandomReplyType: %q", opts.UpdateRandomReplyType)
 	}
 
-	return c.doRequest(new(payload.UpdatePlanReply), "/open/update-plan-reply", map[string]string{
+	_, err := c.call[any](ctx, Request{Path: "open/update-plan-reply", Params: map[string]string{
 		"plan_id":                  opts.PlanID,
 		"sku_id":                   opts.SkuID,
 		"auto_reply":               opts.AutoReply,
 		"auto_random_reply":        opts.AutoRandomReply,
 		"update_random_reply_type": opts.UpdateRandomReplyType,
-	})
+	}})
+
+	return err
+}
+
+func (c *Client) call[T any](ctx context.Context, r Request) (T, error) {
+	resp, err := c.Post(ctx, r)
+	if err != nil {
+		var zero T
+
+		return zero, err
+	}
+
+	return resp.Decode[T]()
 }

@@ -3,78 +3,186 @@ package afdian
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/md5" //nolint:gosec
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
+	"net/url"
+	"reflect"
+	"runtime/debug"
+	"sync"
 	"time"
-
-	"github.com/Sn0wo2/go-afdian-api/v2/internal/utils"
-	"github.com/parquet-go/bitpack/unsafecast"
 )
 
+const (
+	ECParamsIncomplete   = 400001
+	ECTimeExpired        = 400002
+	ECInvalidJSON        = 400003
+	ECNoValidTokenFound  = 400004
+	ECSignValidationFail = 400005
+)
+
+const defaultBaseURL = "https://afdian.com/api/"
+
 type Client struct {
-	cfg     *Config
-	WebHook *WebHook
-	HTTP    *http.Client
+	BaseURL           string
+	UserAgent         string
+	UserID            string
+	APIToken          string
+	OAuthClientID     string
+	OAuthClientSecret string
+	HTTPClient        *http.Client
+	PreRequestHook    func(req *http.Request) (Response, error)
+	Callback          func(req *http.Request, resp Response, err error) (Response, error)
 }
 
-func NewClient(cfg *Config, hc ...*http.Client) *Client {
-	h := http.DefaultClient
-	if len(hc) > 0 {
-		h = hc[0]
-	}
-
-	c := *cfg
-	c.BaseURL = cmp.Or(c.BaseURL, "https://afdian.com/api")
-	c.UserAgent = cmp.Or(c.UserAgent, utils.UserAgent{}.String())
-
-	if c.WebHookListenAddr != "" && c.WebHookPath == "" {
-		c.WebHookPath = "/"
-	}
-
-	return &Client{cfg: &c, HTTP: h}
+func NewClient(userID, apiToken string) *Client {
+	return &Client{UserID: userID, APIToken: apiToken}
 }
 
-func (c *Client) Send(path string, params map[string]string) (*http.Response, error) {
-	filtered := maps.Clone(params)
-	maps.DeleteFunc(filtered, func(_, v string) bool { return v == "" })
-
-	paramsJSON, err := json.Marshal(filtered, json.Deterministic(true))
+func (c *Client) Post(ctx context.Context, r Request) (resp Response, err error) {
+	u, err := url.Parse(cmp.Or(c.BaseURL, defaultBaseURL))
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal params: %w", err)
+		return Response{}, err
 	}
 
-	ts := time.Now().Unix()
+	if r.Payload == nil {
+		params := maps.Clone(r.Params)
+		maps.DeleteFunc(params, func(_, v string) bool { return v == "" })
 
-	paramsStr := unsafecast.String(paramsJSON)
-	if len(filtered) == 0 {
-		paramsStr = ""
+		var encoded []byte
+
+		if len(params) > 0 {
+			if encoded, err = json.Marshal(params, json.Deterministic(true)); err != nil {
+				return Response{}, err
+			}
+		}
+
+		ts := time.Now().Unix()
+
+		if r.Payload, err = json.Marshal(struct {
+			UserID string `json:"user_id"`
+			Params string `json:"params,omitempty"`
+			Ts     int64  `json:"ts"`
+			Sign   string `json:"sign"`
+		}{
+			UserID: c.UserID,
+			Params: string(encoded),
+			Ts:     ts,
+			Sign:   fmt.Sprintf("%x", md5.Sum(fmt.Appendf(nil, "%sparams%sts%duser_id%s", c.APIToken, encoded, ts, c.UserID))), //nolint:gosec
+		}); err != nil {
+			return Response{}, err
+		}
 	}
 
-	body, err := json.Marshal(struct {
-		UserID string `json:"user_id,omitempty"`
-		Params string `json:"params,omitempty"`
-		Ts     int64  `json:"ts,omitempty"`
-		Sign   string `json:"sign,omitempty"`
-	}{
-		UserID: c.cfg.UserID,
-		Params: paramsStr,
-		Ts:     ts,
-		Sign:   fmt.Sprintf("%x", md5.Sum(unsafecast.Bytes(fmt.Sprintf("%sparams%sts%duser_id%s", c.cfg.APIToken, paramsStr, ts, c.cfg.UserID)))), //nolint:gosec
-	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.JoinPath(r.Path).String(), bytes.NewReader(r.Payload))
 	if err != nil {
-		return nil, err
-	}
-
-	req, err := http.NewRequest(http.MethodPost, c.cfg.BaseURL+path, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
+		return Response{}, err
 	}
 
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", c.cfg.UserAgent)
+	req.Header.Set("User-Agent", cmp.Or(c.UserAgent, userAgent()))
+	maps.Copy(req.Header, r.Header)
 
-	return c.HTTP.Do(req)
+	if c.PreRequestHook != nil {
+		if resp, err = c.PreRequestHook(req); err != nil || resp.Status != 0 {
+			return resp, err
+		}
+	}
+
+	if c.Callback != nil {
+		defer func() { resp, err = c.Callback(req, resp, err) }()
+	}
+
+	res, err := cmp.Or(c.HTTPClient, http.DefaultClient).Do(req)
+	if err != nil {
+		return Response{}, err
+	}
+
+	defer func() { _ = res.Body.Close() }()
+
+	resp = Response{Header: res.Header, Status: res.StatusCode}
+	resp.Content, err = io.ReadAll(res.Body)
+
+	return resp, err
 }
+
+type Request struct {
+	Path    string
+	Params  map[string]string
+	Header  http.Header
+	Payload []byte
+}
+
+type Response struct {
+	Header  http.Header
+	Status  int
+	Content []byte
+}
+
+func (r Response) Decode[T any]() (T, error) {
+	var (
+		data     T
+		envelope APIError
+	)
+
+	if r.Status != http.StatusOK {
+		return data, fmt.Errorf("unexpected status code: %d", r.Status)
+	}
+
+	if err := json.Unmarshal(r.Content, &envelope); err != nil {
+		return data, err
+	}
+
+	if envelope.EC != http.StatusOK {
+		return data, &envelope
+	}
+
+	if len(envelope.Data) == 0 {
+		return data, nil
+	}
+
+	err := json.Unmarshal(envelope.Data, &data)
+
+	return data, err
+}
+
+type APIError struct {
+	EC   int            `json:"ec"`
+	EM   string         `json:"em"`
+	Data jsontext.Value `json:"data,omitzero"`
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("afdian api error: ec=%d, em=%s", e.EC, e.EM)
+}
+
+var userAgent = sync.OnceValue(func() string {
+	version := "dev"
+
+	if info, ok := debug.ReadBuildInfo(); ok {
+		path := reflect.TypeFor[Client]().PkgPath()
+
+		for _, m := range append(info.Deps, &info.Main) {
+			if m.Path != path {
+				continue
+			}
+
+			if m.Replace != nil {
+				m = m.Replace
+			}
+
+			if m.Version != "" && m.Version != "(devel)" {
+				version = m.Version
+			}
+
+			break
+		}
+	}
+
+	return "go-afdian-api/" + version
+})
